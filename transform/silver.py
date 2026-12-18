@@ -26,9 +26,11 @@ def add_partitions(df: pd.DataFrame, table: str, orders: pd.DataFrame) -> pd.Dat
         ts = df["order_purchase_timestamp"]
     else:
         join_col = "customer_id" if table == "customers" else "order_id"
-        lookup = orders.drop_duplicates(join_col).set_index(join_col)["order_purchase_timestamp"] \
-            if not orders.empty else pd.Series(dtype="datetime64[us]")
-        ts = pd.to_datetime(df[join_col].map(lookup))
+        if orders.empty:
+            ts = pd.Series(pd.NaT, index=df.index, dtype="datetime64[us]")
+        else:
+            lookup = orders.drop_duplicates(join_col).set_index(join_col)["order_purchase_timestamp"]
+            ts = pd.to_datetime(df[join_col].map(lookup))
     df["year"] = ts.dt.year.fillna(0).astype("int64")
     df["month"] = ts.dt.month.fillna(0).astype("int64")
     return df
