@@ -43,6 +43,87 @@ def build_batch_1(raw: dict, rng: np.random.Generator):
     return batch_1, payments[held_mask]
 
 
+DUPLICATE_FRACTION = 0.05
+ORPHAN_FRACTION = 0.01
+INVALID_FRACTION = 0.02
+
+# One corruption per kind of bad row the transform stage must catch.
+CORRUPTIONS = {
+    "orders": [
+        ("order_id", ""),                                       # missing primary key
+        ("order_purchase_timestamp", "2018-02-30 25:61:00"),    # impossible date
+        ("order_purchase_timestamp", "not-a-date"),             # malformed timestamp
+    ],
+    "order_items": [
+        ("price", "NEGATE"),                                    # price < 0
+        ("freight_value", "NEGATE"),                            # freight_value < 0
+        ("order_id", ""),                                       # missing key
+    ],
+    "payments": [
+        ("payment_value", "0"),                                 # payment_value <= 0
+        ("payment_value", "-12.50"),                            # payment_value < 0
+        ("order_id", ""),                                       # missing key
+    ],
+    "customers": [
+        ("customer_id", ""),                                    # missing primary key
+    ],
+}
+
+
+def replay_duplicates(tables: dict, rng: np.random.Generator) -> dict:
+    """5% of batch-1 rows sent again, like a network retry."""
+    seed = int(rng.integers(1_000_000))
+    return {t: df.sample(frac=DUPLICATE_FRACTION, random_state=seed) for t, df in tables.items()}
+
+
+def make_orphan_payments(payments: pd.DataFrame, orders: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
+    """~1% payments whose order_id does not exist anywhere."""
+    n = max(1, int(len(payments) * ORPHAN_FRACTION))
+    orphans = payments.sample(n=n, random_state=int(rng.integers(1_000_000))).copy()
+    known = set(orders["order_id"])
+    new_ids = []
+    while len(new_ids) < n:
+        candidate = f"{int(rng.integers(2**63)):016x}{int(rng.integers(2**63)):016x}"
+        if candidate not in known:
+            new_ids.append(candidate)
+    orphans["order_id"] = new_ids
+    orphans["payment_sequential"] = "1"
+    return orphans
+
+
+def make_invalid_rows(table: str, source: pd.DataFrame, n: int, rng: np.random.Generator) -> pd.DataFrame:
+    """Copy n real rows and break one field in each of them."""
+    bad = source.sample(n=n, replace=n > len(source), random_state=int(rng.integers(1_000_000))).copy()
+    kinds = CORRUPTIONS[table]
+    for i, idx in enumerate(bad.index.tolist()):
+        column, value = kinds[i % len(kinds)]
+        pos = bad.columns.get_loc(column)
+        if value == "NEGATE":
+            value = f"-{bad.iat[i, pos]}"
+        bad.iat[i, pos] = value
+    return bad
+
+
+def build_batch_2(raw: dict, batch_1: dict, held_payments: pd.DataFrame, rng: np.random.Generator) -> dict:
+    duplicates = replay_duplicates(batch_1, rng)
+    batch_2 = {
+        "orders": duplicates["orders"],
+        "order_items": duplicates["order_items"],
+        "customers": duplicates["customers"],
+        "payments": pd.concat([
+            held_payments,
+            duplicates["payments"],
+            make_orphan_payments(raw["payments"], raw["orders"], rng),
+        ]),
+    }
+    for table, df in batch_2.items():
+        n_bad = max(1, round(len(df) * INVALID_FRACTION))
+        bad = make_invalid_rows(table, raw[table], n_bad, rng)
+        # shuffle so bad rows are mixed in, not all at the end
+        batch_2[table] = pd.concat([df, bad]).sample(frac=1, random_state=int(rng.integers(1_000_000)))
+    return batch_2
+
+
 def write_batch(batch_id: int, tables: dict) -> dict:
     counts = {}
     for table, df in tables.items():
@@ -61,7 +142,12 @@ def main() -> None:
 
     raw = load_raw()
     batch_1, held_payments = build_batch_1(raw, rng)
-    manifest = {"batch_1": write_batch(1, batch_1), "held_back_payments": len(held_payments)}
+    batch_2 = build_batch_2(raw, batch_1, held_payments, rng)
+    manifest = {
+        "batch_1": write_batch(1, batch_1),
+        "batch_2": write_batch(2, batch_2),
+        "held_back_payments": len(held_payments),
+    }
 
     BATCH_DIR.mkdir(parents=True, exist_ok=True)
     (BATCH_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2))
