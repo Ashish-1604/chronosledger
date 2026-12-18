@@ -54,39 +54,69 @@ def read_table(layer: str, table: str, drop: tuple = ()) -> pd.DataFrame:
     return df.drop(columns=[c for c in drop if c in df.columns])
 
 
-def write_table(df: pd.DataFrame, layer: str, table: str, partition_cols: list) -> None:
-    """Overwrite a parquet table partitioned by `partition_cols`."""
+def _glue_name(layer: str, table: str) -> str:
+    return table if layer == "gold" else f"{layer}_{table}"
+
+
+def _write(df: pd.DataFrame, layer: str, table: str, partition_cols: list, replace_all: bool) -> None:
+    """Write exactly one file per partition with a FIXED name (part-0.parquet).
+
+    Fixed names make every write an overwrite of the same objects, and a single
+    S3 PUT is atomic. So readers never see a half-written table, and two Lambdas
+    writing the same table at once cannot leave duplicate files behind (last
+    writer wins with identical content). With replace_all, partitions that no
+    longer exist in df are deleted afterwards.
+    """
     path = table_path(layer, table)
+    written, partitions = [], {}
+    for values, part in df.groupby(partition_cols):
+        values = values if isinstance(values, tuple) else (values,)
+        folder = path + "/".join(f"{c}={v}" for c, v in zip(partition_cols, values)) + "/"
+        key = folder + "part-0.parquet"
+        data = part.drop(columns=partition_cols)
+        if is_s3():
+            import awswrangler as wr
+            wr.s3.to_parquet(data, key, index=False)
+        else:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            data.to_parquet(key, index=False)
+        written.append(key)
+        partitions[folder] = [str(v) for v in values]
+
     if is_s3():
         import awswrangler as wr
-        # Write-new-then-delete-old instead of delete-then-write: a reader in a
-        # concurrent Lambda never sees an empty or half-written table. In the
-        # short moment where old and new files both exist, readers de-duplicate
-        # on the natural key, so the result is still correct.
-        old_files = wr.s3.list_objects(path)
-        wr.s3.to_parquet(
-            df, path, dataset=True, mode="append", partition_cols=partition_cols,
-            database=GLUE_DATABASE, table=f"{layer}_{table}" if layer != "gold" else table,
-        )
-        if old_files:
-            wr.s3.delete_objects(old_files)
-    else:
-        shutil.rmtree(path, ignore_errors=True)
-        df.to_parquet(path, partition_cols=partition_cols, index=False)
+        if replace_all:
+            stale = [k for k in wr.s3.list_objects(path) if k not in written]
+            if stale:
+                wr.s3.delete_objects(stale)
+        if GLUE_DATABASE:
+            _register_in_glue(df, layer, table, partition_cols, partitions)
+    elif replace_all:
+        keep = {str(Path(k).resolve()) for k in written}
+        for f in Path(path).rglob("*.parquet"):
+            if str(f.resolve()) not in keep:
+                f.unlink()
+
+
+def _register_in_glue(df, layer, table, partition_cols, partitions) -> None:
+    """Create the Athena table once, then add any new partitions."""
+    import awswrangler as wr
+    name = _glue_name(layer, table)
+    if not wr.catalog.does_table_exist(database=GLUE_DATABASE, table=name):
+        columns, partition_types = wr.catalog.extract_athena_types(
+            df, index=False, partition_cols=partition_cols)
+        wr.catalog.create_parquet_table(
+            database=GLUE_DATABASE, table=name, path=table_path(layer, table),
+            columns_types=columns, partitions_types=partition_types)
+    wr.catalog.add_parquet_partitions(
+        database=GLUE_DATABASE, table=name, partitions_values=partitions)
+
+
+def write_table(df: pd.DataFrame, layer: str, table: str, partition_cols: list) -> None:
+    """Replace a whole parquet table partitioned by `partition_cols`."""
+    _write(df, layer, table, partition_cols, replace_all=True)
 
 
 def write_partition(df: pd.DataFrame, layer: str, table: str, partition_col: str) -> None:
-    """Overwrite only the partitions present in df (used for quarantine per batch)."""
-    path = table_path(layer, table)
-    if is_s3():
-        import awswrangler as wr
-        wr.s3.to_parquet(
-            df, path, dataset=True, mode="overwrite_partitions", partition_cols=[partition_col],
-            database=GLUE_DATABASE, table=f"{layer}_{table}",
-        )
-    else:
-        for value, part in df.groupby(partition_col):
-            out = Path(path) / f"{partition_col}={value}"
-            shutil.rmtree(out, ignore_errors=True)
-            out.mkdir(parents=True)
-            part.drop(columns=[partition_col]).to_parquet(out / "part-0.parquet", index=False)
+    """Replace only the partitions present in df (quarantine, one per batch)."""
+    _write(df, layer, table, [partition_col], replace_all=False)
