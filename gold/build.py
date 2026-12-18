@@ -13,14 +13,21 @@ from gold.kpis import build_state_monthly_kpis
 from gold.reconcile import build_fact
 from transform import lake
 from transform.logs import log
+from transform.silver import dedupe
 
 PARTITIONS = ["purchase_year", "purchase_month"]
 SILVER_PARTITIONS = ("year", "month")
 
 
+def _dedupe(df, table):
+    return dedupe(df, table) if not df.empty else df
+
+
 def rebuild_gold() -> dict:
     started = time.time()
-    silver = {t: lake.read_table("silver", t, drop=SILVER_PARTITIONS)
+    # dedupe on read: while another Lambda replaces a table, old and new files
+    # can exist together for a moment
+    silver = {t: _dedupe(lake.read_table("silver", t, drop=SILVER_PARTITIONS), t)
               for t in ["orders", "order_items", "payments", "customers"]}
     if silver["orders"].empty and silver["payments"].empty:
         log("gold_skipped", reason="silver is empty")
