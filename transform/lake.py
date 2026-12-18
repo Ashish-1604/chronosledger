@@ -4,8 +4,8 @@ LAKE_ROOT=s3://bucket  -> uses awswrangler (AWS SDK for pandas) and registers
                           every table in the Glue Data Catalog for Athena.
 LAKE_ROOT=./lake       -> plain pandas + pyarrow on the local disk.
 
-Every write is a full overwrite of the target path. Writing the same data twice
-therefore gives the same result, which is what makes the pipeline idempotent.
+Every write replaces the whole table. Writing the same data twice therefore
+gives the same result, which is what makes the pipeline idempotent.
 """
 import os
 import shutil
@@ -59,10 +59,17 @@ def write_table(df: pd.DataFrame, layer: str, table: str, partition_cols: list) 
     path = table_path(layer, table)
     if is_s3():
         import awswrangler as wr
+        # Write-new-then-delete-old instead of delete-then-write: a reader in a
+        # concurrent Lambda never sees an empty or half-written table. In the
+        # short moment where old and new files both exist, readers de-duplicate
+        # on the natural key, so the result is still correct.
+        old_files = wr.s3.list_objects(path)
         wr.s3.to_parquet(
-            df, path, dataset=True, mode="overwrite", partition_cols=partition_cols,
+            df, path, dataset=True, mode="append", partition_cols=partition_cols,
             database=GLUE_DATABASE, table=f"{layer}_{table}" if layer != "gold" else table,
         )
+        if old_files:
+            wr.s3.delete_objects(old_files)
     else:
         shutil.rmtree(path, ignore_errors=True)
         df.to_parquet(path, partition_cols=partition_cols, index=False)
