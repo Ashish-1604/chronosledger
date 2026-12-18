@@ -9,6 +9,7 @@ stalls the pipeline.
 import json
 from urllib.parse import unquote_plus
 
+from gold.build import rebuild_gold
 from transform.logs import log
 from transform.processor import process_object, sort_key
 
@@ -43,6 +44,11 @@ def lambda_handler(event, context=None):
             log("file_failed", level="ERROR", source=uri, message_id=message_id,
                 error_type=type(exc).__name__, error=str(exc))
             failures.append(message_id)
+
+    if processed:
+        # If this raises, the whole batch is retried; that is safe because
+        # every step above is idempotent.
+        rebuild_gold()
 
     log("invocation_done", files_processed=len(processed), messages_failed=len(failures))
     return {"batchItemFailures": [{"itemIdentifier": m} for m in dict.fromkeys(failures)]}
