@@ -80,12 +80,25 @@ def build_fact(orders, items, payments, customers) -> pd.DataFrame:
 
 
 def add_delivery_sla(fact: pd.DataFrame) -> pd.DataFrame:
-    return fact  # filled in by the delivery SLA step
+    """is_late_delivery and delivery_delay_days; both NULL when not delivered yet."""
+    delivered = pd.to_datetime(fact.get("order_delivered_customer_date"))
+    estimated = pd.to_datetime(fact.get("order_estimated_delivery_date"))
+    known = delivered.notna() & estimated.notna()
+
+    fact["is_late_delivery"] = pd.array([pd.NA] * len(fact), dtype="boolean")
+    fact.loc[known, "is_late_delivery"] = delivered[known] > estimated[known]
+
+    # positive = days late, negative = days early (fractional, 2 decimals)
+    delay = (delivered - estimated).dt.total_seconds() / 86400
+    fact["delivery_delay_days"] = delay.where(known).round(2)
+    return fact
 
 
 COLUMNS = [
     "order_id", "customer_id", "customer_unique_id", "customer_city", "customer_state",
     "order_status", "order_purchase_timestamp",
+    "order_delivered_customer_date", "order_estimated_delivery_date",
+    "is_late_delivery", "delivery_delay_days",
     "item_count", "payment_count", "expected_total", "paid_total", "amount_difference",
     "reconciliation_status",
     "purchase_year", "purchase_month",
